@@ -49,10 +49,19 @@ class Feed:
         self.bs = sdk
 
     def login(self):
-        with timeout():
-            result = self.bs.login()
-            if result.error_code != "0":
-                raise ConnectionError(result.error_msg)
+        for attempt in range(1,4):
+            try:
+                with timeout():
+                    result = self.bs.login()
+                    if result.error_code != "0":
+                        raise ConnectionError(f"{result.error_code} {result.error_msg}")
+                return
+            except (OSError,RuntimeError) as exc:
+                if attempt == 3:
+                    raise ConnectionError(f"BaoStock 登录连续失败，未取得行情。{exc}") from exc
+                print(f"BaoStock 登录失败，准备第 {attempt+1} 次连接 · {exc}",flush=True)
+                clock.sleep(attempt)
+
 
     def logout(self):
         try:
@@ -70,7 +79,7 @@ class Feed:
                     while result.error_code == "0" and result.next():
                         records.append(result.get_row_data())
                     if result.error_code != "0":
-                        raise ConnectionError(result.error_msg)
+                        raise ConnectionError(f"{func} {result.error_code} {result.error_msg}")
                     if func == "query_all_stock" and pd.Timestamp(result.day) != pd.Timestamp(kwargs["day"]):
                         raise ValueError("证券清单日期不一致")
                     if not records:
@@ -78,8 +87,14 @@ class Feed:
                     df = pd.DataFrame(records, columns=result.fields)
                     fields = ["code_name","calendar_date","is_trading_day","ipoDate","outDate","isST"]
                     fields.append("tradeStatus" if func=="query_all_stock" else "tradestatus")
-                    known = {field.lower():field for field in fields}
-                    return df.rename(columns=lambda x: known.get(x.lower(), x.lower()))
+                    known = {key.replace("_","").lower():key for key in fields}
+                    def normalize(x):
+                        col = str(x).strip().lower()
+                        return known.get(col.replace("_",""), col)
+                    df = df.rename(columns=normalize)
+                    if df.columns.duplicated().any():
+                        raise ValueError(f"{func} 返回了重复字段")
+                    return df
             except Exception:
                 if attempt:
                     raise
@@ -89,10 +104,12 @@ class Feed:
     def sessions(self, end):
         start = (pd.Timestamp(end)-pd.Timedelta(days=430)).date().isoformat()
         data = self.get("query_trade_dates", start_date=start, end_date=end)
-        dates = pd.DatetimeIndex(data.calendar_date)
-        status = data.is_trading_day.astype(str)
-        if not dates.equals(pd.date_range(start, end)) or not status.isin(["0","1"]).all():
-            raise ValueError("交易日历不完整，停止扫描")
+        require(data, ["calendar_date","is_trading_day"], "交易日历")
+        data = data.drop_duplicates().sort_values("calendar_date")
+        dates = pd.DatetimeIndex(pd.to_datetime(data.calendar_date.astype(str)))
+        status = data.is_trading_day.astype(str).str.strip()
+        if not dates.normalize().strftime("%Y-%m-%d").equals(pd.date_range(start,end).strftime("%Y-%m-%d")) or not status.isin(["0","1"]).all():
+            raise ValueError(f"交易日历不完整，要求 {start} 到 {end} 共431个自然日，收到 {len(data)} 行。停止扫描")
         days = dates[status.eq("1")][-240:]
         if len(days) < MIN_HISTORY_BARS or (pd.Timestamp(end)-days[-1]).days > 15:
             raise ValueError("无可信的最近交易日")
@@ -105,18 +122,41 @@ class Feed:
                         frequency="d", adjustflag="3" if index else "2")
 
 
+def require(frame, names, source):
+    missing = sorted(set(names)-set(frame.columns))
+    if missing:
+        raise ValueError(f"{source}缺少 {missing}，实际字段 {list(frame.columns)}")
+
+
 def universe(snapshot, basic, day):
-    if snapshot.code.duplicated().any() or basic.code.duplicated().any():
-        raise ValueError("证券清单或上市资料代码重复")
-    active = snapshot[snapshot.code.str.fullmatch(MAIN)].copy()
-    info = basic[basic.code.str.fullmatch(MAIN) & basic.type.eq("1")].copy()
-    # Do not use today's status or today's name to prune historical lists.
-    info["ipo"] = pd.to_datetime(info.ipoDate, errors="coerce")
-    info["out"] = pd.to_datetime(info.outDate, errors="coerce")
-    expected = info[info.ipo.le(day) & (info.out.isna() | info.out.gt(day))]
+    require(snapshot, ["code","code_name","tradeStatus"], "目标日名单")
+    require(basic, ["code","type","ipoDate","outDate","status"], "上市资料")
+    def scope(df, fields):
+        part = df[fields].copy()
+        part["code"] = part.code.astype(str).str.strip().str.lower()
+        part = part[part.code.str.fullmatch(MAIN)].copy()
+        for field in fields[1:]:
+            part[field] = part[field].fillna("").astype(str).str.strip()
+        return part.drop_duplicates()
+    # Identical provider repeats and duplicates outside the stock scope carry
+    # no information. Contradictory records within the scope must never win.
+    active = scope(snapshot, ["code","tradeStatus","code_name"])
+    info = scope(basic, ["code","type","ipoDate","outDate","status"])
+    info = info[info.type.eq("1")].copy()
+    for title, f in [("交易清单",active),("证券资料",info)]:
+        conflict = f.code.duplicated(keep=False)
+        if conflict.any():
+            raise ValueError(f"{title}主板代码记录冲突 {f.code[conflict].unique()[:5].tolist()}")
+    info["ipo"] = pd.to_datetime(info.ipoDate, format="%Y-%m-%d", errors="coerce")
+    info["out"] = pd.to_datetime(info.outDate, format="%Y-%m-%d", errors="coerce")
+    expected = info[info.ipo.le(day) & (info.out.gt(day) |
+                    (info.outDate.eq("") & info.status.eq("1")))]
     missing = sorted(set(expected.code)-set(active.code))
-    if len(expected) < 2000 or len(active) < 2000 or len(missing) > .02*len(expected):
-        raise ValueError("主板清单疑似截断或缺失超过2%，停止排名")
+    unknown = sorted(set(active.code)-set(info.code))
+    print(f"目标日主板清单 {len(active)} · 预计在市 {len(expected)} · 缺名单 {len(missing)} · 缺资料 {len(unknown)}",flush=True)
+    if (len(expected) < 2000 or len(active) < 2000 or len(missing) > .02*len(expected)
+            or len(unknown) > .02*len(active)):
+        raise ValueError(f"主板名单或资料不全，暂停排名。名单缺口示例 {missing[:3]}，基础资料缺口示例 {unknown[:3]}")
     merged = active.merge(info[["code","ipo","out","outDate","status"]], how="left", on="code")
     pool = {}
     audit = [(c, "", "目标日清单缺失") for c in missing]
@@ -138,6 +178,9 @@ def universe(snapshot, basic, day):
 
 
 def validate(frame, code, days, index=False):
+    require(frame, ["code","date","close"] if index else
+            ["code","date","open","high","low","close","volume","amount","adjustflag","turn","isST","tradestatus"],
+            code+"日线")
     if frame.empty or not frame.code.eq(code).all():
         raise ValueError("空行情或证券代码不匹配")
     d = frame.copy()
@@ -156,12 +199,18 @@ def validate(frame, code, days, index=False):
         if not (np.isfinite(d.close) & d.close.gt(0)).all():
             raise ValueError("指数价格无效")
         return d[["date","close"]]
+    for key in ("adjustflag","isST","tradestatus"):
+        d[key] = d[key].astype(str).str.strip()
     if not d.adjustflag.eq("2").all():
         raise ValueError("未验证前复权")
-    if d.isST.iloc[-1] != "0" or d.tradestatus.iloc[-1] != "1":
-        raise ValueError("ST、停牌或状态不明")
-    if not d.tradestatus.isin(["0","1"]).all() or not d.tradestatus.tail(120).eq("1").all():
-        raise ValueError("近120日有停牌或状态缺失")
+    if d.isST.iloc[-1] not in ("0","1") or not d.tradestatus.isin(["0","1"]).all():
+        raise ValueError("风险标识或交易状态缺失")
+    if d.tradestatus.iloc[-1] != "1":
+        raise ValueError("交易清单与末日日线状态冲突")
+    if d.isST.iloc[-1] == "1":
+        raise ValueError("目标日ST")
+    if not d.tradestatus.tail(120).eq("1").all():
+        raise ValueError("近120日有停牌")
     d = d[d.tradestatus.eq("1")].copy().reset_index(drop=True)
     prices = ["open","high","low","close","volume","amount"]
     x = d[prices].apply(pd.to_numeric, errors="coerce")
@@ -169,9 +218,9 @@ def validate(frame, code, days, index=False):
         raise ValueError("价格、量或金额无效")
     if (x.high < x[["open","close","low"]].max(axis=1)).any() or (x.low > x[["open","close"]].min(axis=1)).any():
         raise ValueError("OHLC不一致")
-    d[prices] = x
+    d[prices] = x.astype(float)
     turn = pd.to_numeric(d.turn, errors="coerce")
-    d["turnover"] = turn.where(np.isfinite(turn) & turn.gt(0))
+    d["turnover"] = turn.where(np.isfinite(turn) & turn.gt(0) & turn.le(100))
     d["pct_chg"] = d.close.pct_change(fill_method=None)*100
     return d
 

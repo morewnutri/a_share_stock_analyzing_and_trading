@@ -56,7 +56,9 @@ def range_metrics(d):
     lo, hi = float(w.low.quantile(.10)), float(w.high.quantile(.90))
     span = hi-lo
     if span <= 1e-10:
-        return {"is_range": 0, "fail_range_reason": "无波幅"}
+        return dict(is_range=0, fail_range_reason="无波幅", box_lo=lo, box_hi=hi, box_width=0.,
+                    box_type="无波幅", box_pos=np.nan, inside=np.nan, drift=np.nan, slope=np.nan,
+                    legs=0, abs_drift=np.nan)
     width = 100*span/lo
     pos = (float(d.close.iloc[-1])-lo)/span
     inside = np.mean((c >= lo) & (c <= hi))
@@ -95,7 +97,7 @@ def rank(rows, top=30):
     if top < 1 or not rows:
         raise ValueError("没有可排名的个股或 top 非正")
     df = pd.DataFrame(rows).sort_values("code").reset_index(drop=True)
-    if df.code.duplicated().any() or df.date.nunique() != 1:
+    if df.code.duplicated().any() or df.date.isna().any() or df.date.nunique() != 1:
         raise ValueError("股票重复或交易日不一致")
     reasons = (m._pre_fail_reason, m._breakout_fail_reason, m._uptrend_fail_reason,
                m._low_spike_fail_reason, m._relative_defense_fail_reason, m._bull_ma_fail_reason)
