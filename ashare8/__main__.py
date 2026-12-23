@@ -11,10 +11,11 @@ from .data import Feed, cached, cutoff, universe, validate, SHANGHAI
 from .models import INDEX_DEFINITIONS, BENCHMARK_MODE
 from .screen import describe, rank
 from .report import write_report
+from . import value
 from .chips import calc_moving_chip_profile
 
 
-def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True):
+def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True):
     root = Path(dest)
     end = cutoff(as_of=as_of)
     print(f"1/4 核对上海交易日历 · 截至 {end}",flush=True)
@@ -51,7 +52,7 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True):
             audit.append((symbol, name, str(err)))
         else:
             consecutive = 0
-            rows.append(describe(hist, symbol[3:], name, indices))
+            rows.append(describe(hist, symbol[3:], name, indices, classic, chips))
         if consecutive and failures <= 5:
             print(f"行情核查失败 {symbol} · {audit[-1][-1]}",flush=True)
         if consecutive >= 15:
@@ -65,7 +66,7 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True):
         pd.DataFrame(audit, columns=["code","name","reason"]).to_csv(root/"failed.csv", index=False)
         raise RuntimeError(f"待查 {len(pool)}，有效 {len(rows)}，异常 {failures}。异常超过5%或有效覆盖不足70%，停止发布。见 {root/'failed.csv'}")
     print(f"4/4 有效 {len(rows)} 只，计算八表和输出明细",flush=True)
-    df, tables = rank(rows, top)
+    df, tables = rank(rows, top, classic)
     notes.append(f"清单初筛通过 {len(pool)} · 可计算 {len(df)} · 排除或待核查 {len(audit)} · 行情异常 {failures} · 明细见 excluded.csv")
     if failures or any(a[2]=="目标日清单缺失" for a in audit):
         notes.append("⚠ 数据不完整，名次仅在通过核查的样本内有效。")
@@ -74,32 +75,41 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True):
         if len(part):
             r = part.iloc[0]
             notes.append(f"{r.defense_benchmark_name} {r.defense_benchmark_date} · 5日 {r.defense_index_5d_pct:.2f}% · 10日 {r.defense_index_10d_pct:.2f}% · 回调条件 {'满足' if r.defense_index_pullback else '未满足'} · 对齐 {len(part)}")
-    # Calculate expensive side data only after all rankings are final.
-    selected = sorted(set().union(*(set(f.index) for f in list(tables.values())[:3])))
-    for col in ["chip_cost50","chip_concentration70_pct","chip_profit_ratio_pct"]:
-        df[col] = np.nan
-    df["chip_confidence"] = pd.Series("未计算", index=df.index, dtype=object)
-    if chips:
-        for idx in selected:
-            code = df.at[idx, "code"]
-            symbol = ("sh." if code.startswith("6") else "sz.")+code
-            d = cached(feed, root/"cache", symbol, days)
-            d["chip_center_source"] = "ohlc4"
-            result = calc_moving_chip_profile(d, "baostock", "baostock", "forward_adjusted")
-            for k,v in result.items():
-                if k not in df:
-                    df[k] = "" if isinstance(v,str) else np.nan
-                df.at[idx,k] = v
-        notes.append(f"表1–3展示样本 {len(selected)} 只，筹码覆盖达标 {int(df.get('chip_valid',pd.Series(dtype=float)).sum())} 只。四价均值近似，不参与排名。")
+    if classic:
+        notes.append("表1–7 原版规则与排序 · 采用当前主板数据核验和最多240日输入。"
+                     + (f"合格筹码估算 {df.chip_valid.sum()} 只，参与表1–3加分。" if chips else "已关闭筹码加分，排名可能变化。"))
     else:
-        notes.append("已关闭筹码估算，排序保持不变。")
+        notes.append("表1–7 改进版 · 多头初排优先，筹码仅展示。")
+        # Calculate expensive side data only after all rankings are final.
+        selected = sorted(set().union(*(set(f.index) for f in list(tables.values())[:3])))
+        for col in ["chip_cost50","chip_concentration70_pct","chip_profit_ratio_pct"]:
+            df[col] = np.nan
+        df["chip_confidence"] = pd.Series("未计算", index=df.index, dtype=object)
+        if chips:
+            for idx in selected:
+                code = df.at[idx, "code"]
+                symbol = ("sh." if code.startswith("6") else "sz.")+code
+                d = cached(feed, root/"cache", symbol, days)
+                d["chip_center_source"] = "ohlc4"
+                result = calc_moving_chip_profile(d, "baostock", "baostock", "forward_adjusted")
+                for k,v in result.items():
+                    if k not in df:
+                        df[k] = "" if isinstance(v,str) else np.nan
+                    df.at[idx,k] = v
+            notes.append(f"表1–3展示样本 {len(selected)} 只，筹码覆盖达标 {int(df.get('chip_valid',pd.Series(dtype=float)).sum())} 只。四价均值近似，不参与排名。")
+        else:
+            notes.append("已关闭筹码估算，排序保持不变。")
     tables = {k:df.loc[v.index] for k,v in tables.items()}
+    print("表8 核对同行、估值历史和财报",flush=True)
+    df, tables[value.TITLE] = value.attach(feed, df, days, notes, top)
     # A failed or concurrent run must not change another report for the same day.
     (root/t).mkdir(parents=True,exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="run-",dir=root/t))
     notes.append(f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 完成 · 筛选结果仅供研究")
-    write_report(folder, df, tables, audit, notes, top)
+    write_report(folder, df, tables, audit, notes, top, classic)
     counts = {name:len(table) for name,table in tables.items()}
+    if df.is_value.isna().all():
+        counts[value.TITLE] = None
     (folder/"summary.json").write_text(json.dumps(dict(day=t,valid=len(df),failures=failures,
         counts=counts,notes=notes),ensure_ascii=False),encoding="utf-8")
     print("输出", folder.resolve())
@@ -114,6 +124,7 @@ def main():
     parser.add_argument("--top",type=int,default=30)
     parser.add_argument("--refresh",action="store_true")
     parser.add_argument("--no-chips",action="store_true")
+    parser.add_argument("--early",action="store_true",help="前七表改用改进版，表6初排优先")
     args = parser.parse_args()
     if args.top <= 0:
         parser.error("top 必须为正")
@@ -127,7 +138,7 @@ def main():
     feed = Feed(baostock)
     feed.login()
     try:
-        folder = scan(feed, args.dest, args.as_of, args.top, args.refresh, not args.no_chips)
+        folder = scan(feed, args.dest, args.as_of, args.top, args.refresh, not args.no_chips, not args.early)
         marker = folder/"complete.tmp"
         marker.write_text(str(folder.relative_to(dest)),encoding="utf-8")
         if args.receipt:

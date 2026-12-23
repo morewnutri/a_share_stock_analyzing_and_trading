@@ -79,7 +79,7 @@ def present(folder, display, HTML):
     print(market_note(summary["day"]),flush=True)
     for note in summary["notes"]:
         print(note,flush=True)
-    print("八表展示行数", "　".join(f"{k} {v}" for k,v in summary["counts"].items()),flush=True)
+    print("八表展示行数", "　".join(f"{k} {v if v is not None else '未核实'}" for k,v in summary["counts"].items()),flush=True)
     print("完整报告",folder/"report.html",flush=True)
     for i, block in enumerate(parts[1:],1):
         prefix = parts[0] if i==1 else header+style_end+'<div class="a8">'
@@ -90,7 +90,7 @@ def present(folder, display, HTML):
             print(f"表 {i} 页面显示失败，完整 HTML 和 CSV 仍可查看。{exc}",flush=True)
 
 
-def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None):
+def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None, classic=True):
     from IPython.display import HTML, display
     dest = Path(dest).resolve()
     dest.mkdir(exist_ok=True,parents=True)
@@ -113,6 +113,8 @@ def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None):
         cmd += ["--as-of",as_of]
     if refresh:
         cmd += ["--refresh"]
+    if not classic:
+        cmd += ['--early']
     if not chips:
         cmd += ["--no-chips"]
     run_stream(cmd,log,"运行八表",env)

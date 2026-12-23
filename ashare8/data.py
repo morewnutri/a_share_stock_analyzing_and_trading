@@ -70,7 +70,7 @@ class Feed:
         except Exception as error:
             print("注销异常", error)
 
-    def get(self, func, *args, **kwargs):
+    def get(self, func, *args, allow_empty=False, **kwargs):
         for attempt in range(2):
             try:
                 with timeout():
@@ -82,7 +82,7 @@ class Feed:
                         raise ConnectionError(f"{func} {result.error_code} {result.error_msg}")
                     if func == "query_all_stock" and pd.Timestamp(result.day) != pd.Timestamp(kwargs["day"]):
                         raise ValueError("证券清单日期不一致")
-                    if not records:
+                    if not records and not allow_empty:
                         raise ValueError(f"{func} 数据为空")
                     df = pd.DataFrame(records, columns=result.fields)
                     fields = ["code_name","calendar_date","is_trading_day","ipoDate","outDate","isST"]

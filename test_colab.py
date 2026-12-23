@@ -37,8 +37,8 @@ class ColabTests(unittest.TestCase):
     def test_all_flat(self):
         d=raw(np.ones(200)*10).assign(low=10,high=10)
         _, tables = rank([describe(validate(d,CODE,DAYS),CODE[3:],"示例",{})])
-        self.assertEqual(len(tables),8)
-        self.assertTrue(tables["横盘震荡"].empty)
+        self.assertEqual(len(tables),7)
+        self.assertTrue(tables["多头排列"].empty)
 
     def test_cross_dates(self):
         with TemporaryDirectory() as tmp:

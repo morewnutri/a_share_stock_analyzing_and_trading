@@ -2,12 +2,13 @@
 import numpy as np
 import pandas as pd
 
-from . import models as m
+from . import models as m, classic as original
+from .chips import calc_moving_chip_profile, _empty_chip_result
 
 NAMES = ("预启动", "突破启动", "已启动", "低位放量异动", "逆势抗跌",
-         "多头排列", "逆势抗跌＋多头排列", "横盘震荡")
+         "多头排列", "逆势抗跌＋多头排列", "低估修复观察")
 FLAGS = ("pre_breakout", "breakout_start", "uptrend", "low_volume_spike",
-         "relative_defense", "bull_ma", "defense_bull_combo", "range")
+         "relative_defense", "bull_ma", "defense_bull_combo", "value")
 # Percentages. Research defaults, not estimated probabilities.
 HEAT = {"bias20": 8., "gain20": 15., "gain60": 30.}
 
@@ -77,13 +78,26 @@ def range_metrics(d):
                 abs_drift=abs(drift), fail_range_reason="|".join(k for k,v in checks.items() if not v))
 
 
-def describe(hist, code, name, indices):
+def describe(hist, code, name, indices, classic=False, chips=True):
     d = m.compute_indicators(hist)
+    if classic:
+        d["vma20"] = d.volume.rolling(20).mean()
+        d["turnover_ma20"] = d.turnover.rolling(20).mean()
+        d["breakout_prev_high_20"] = d.close.ge(d.prev_high_20).astype(int)
     source = "baostock" if pd.notna(d.turnover.iloc[-1]) else "missing"
     row = m.summarize_last_row(d, code, name, "baostock", source)
     row.update(m.compute_bull_ma_metrics(d))
     row.update(alignment(d))
-    row.update(range_metrics(d))
+    c = d.close.to_numpy()
+    row.update(prior20=100*(c[-6]/c[-26]-1), rebound5=100*(c[-1]/c[-6]-1),
+               amount20=d.amount.tail(20).mean()/1e8 if "amount" in d else np.nan)
+    if classic:
+        row["pre_turnover_bonus"] = 12 if row["turnover_ratio_20"] >= 1.5 else 0
+        row.update(_empty_chip_result())
+        # Only stocks eligible for tables 1–3 can use chip points.
+        if chips and (not m._pre_fail_reason(row) or not m._uptrend_fail_reason(row)):
+            d["chip_center_source"] = "ohlc4"
+            row.update(calc_moving_chip_profile(d, "baostock", source, "forward_adjusted"))
     row.update(m.compute_relative_defense_metrics(d, code, indices))
     days = streak(d.breakout_prev_high_20)
     row.update(break_days=days, first_break=int(days == 1),
@@ -93,7 +107,8 @@ def describe(hist, code, name, indices):
     return row
 
 
-def rank(rows, top=30):
+def rank(rows, top=30, classic=False):
+    """Rank technical tables only. Valuation needs the entire pool and external data."""
     if top < 1 or not rows:
         raise ValueError("没有可排名的个股或 top 非正")
     df = pd.DataFrame(rows).sort_values("code").reset_index(drop=True)
@@ -101,8 +116,8 @@ def rank(rows, top=30):
         raise ValueError("股票重复或交易日不一致")
     reasons = (m._pre_fail_reason, m._breakout_fail_reason, m._uptrend_fail_reason,
                m._low_spike_fail_reason, m._relative_defense_fail_reason, m._bull_ma_fail_reason)
-    scores = (m.score_pre_breakout, m.score_breakout_start, m.score_uptrend,
-              m.score_low_volume_spike, m.score_relative_defense)
+    scoring = original if classic else m
+    scores = [getattr(scoring, "score_"+key) for key in FLAGS[:5]]
     for key, check in zip(FLAGS, reasons):
         df["fail_"+key+"_reason"] = df.apply(check, axis=1)
         df["is_"+key] = df["fail_"+key+"_reason"].eq("").astype(int)
@@ -135,8 +150,14 @@ def rank(rows, top=30):
     keys += [["-score_low_volume_spike", "-low_volume_ratio_3d"],
              ["-score_relative_defense", "-defense_excess_10d_pct", "-defense_down_day_win_rate"],
              early + ["age", "heat", "-legacy_strength"],
-             early + ["-combo", "age", "heat"],
-             ["-inside", "abs_drift", "-legs"]]
+             early + ["-combo", "age", "heat"]]
+    if classic:
+        keys[:3] = [["-score_"+k, "-vol_ratio_20", "-close_slope_5"] for k in FLAGS[:3]]
+        keys[3].append("-low_turnover_ratio_3d")
+        keys[4].append("-defense_excess_5d_pct")
+        keys[6] = ["-combo", "-score_relative_defense", "-legacy_strength", "-defense_excess_10d_pct"]
     order = [ordered(k, fields) for k, fields in zip(FLAGS, keys)]
     df.loc[order[5], "new_rank"] = np.arange(1, len(order[5])+1)
+    if classic:
+        order[5] = old
     return df, {name: df.loc[idx[:top]].copy() for name, idx in zip(NAMES, order)}

@@ -4,6 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 from .screen import NAMES, FLAGS
+from . import value
 
 LABELS = dict(code="代码", name="名称", date="行情日", close="收盘(前复权)", pct_chg="日涨幅%",
               vol_ratio_20="量/前20均量", turnover_ratio_20="换手/前20均值", cross="当日金叉",
@@ -31,7 +32,7 @@ FIELDS = [
     "score_relative_defense defense_benchmark_name defense_excess_5d_pct defense_excess_10d_pct defense_down_day_win_rate defense_mdd_advantage_pct",
     "phase first_date age strict_days recent extended bias20 gain20 gain60 old_rank ma5 ma10 ma20 ma30",
     "phase age extended bias20 gain20 gain60 combo defense_benchmark_name defense_excess_10d_pct",
-    "box_type box_lo box_hi box_width box_pos inside legs drift slope",
+    value.COLUMNS,
 ]
 METHODS = [
     "收盘高于 MA20、MA30，MA20 近5日斜率为正，DIF > DEA。剔除表2和表3。量比用此前20日，筹码仅展示。",
@@ -41,18 +42,35 @@ METHODS = [
     "沪对上证、深对深成指。基准弱势且10日至少3天下跌，个股5/10日超额≥1/3个百分点，跌日跑赢≥60%，另核对均线、相对强度和回撤。",
     "MA5 > MA10 > MA20 > MA30 且四线今日均上升。排列按顺序连续计数，起点未知为下限。先区分偏热，再按初排、延续、近期重排、成熟、起点未知排列。组内优先近3日多次同升，再看天数和相对涨幅。",
     "取表5、6截榜前交集。先分偏热、阶段和同升确认，再按抗跌60%与原强度40%排序。",
-    "此前60日低价10分位和高价90分位定箱，宽4%–25%，至少80%收盘在箱，跨边≥3次。限制中枢漂移和斜率，今日收盘仍在箱。按在箱比例、绝对漂移、跨边次数排序。",
+    value.METHOD,
+]
+
+ORIGINAL = [
+    "收盘高于 MA20、MA30，MA20 近5日斜率为正，DIF > DEA。剔除表2和表3。量与换手均值含当日，表1–3保留原筹码加分项。",
+    "表1基础条件加 DIF > 0、收盘达到或超过此前20日最高价。表3优先。完整事件见 breakout.csv。",
+    METHODS[2], METHODS[3].replace("只计较强者。","量与换手均达标另加分。"),
+    METHODS[4]+"保留原5日相对强度加分。",
+    "MA5 > MA10 > MA20 > MA30 且四线今日均上升。原强度按当日涨速40、间距30、近5日趋势30排序，初排名次仅供对照。",
+    "取表5、6截榜前交集。按抗跌60%与原强度40%排序。",
+    value.METHOD,
 ]
 
 
-def write_report(root, df, tables, audit, notes, top):
+def write_report(root, df, tables, audit, notes, top, classic=False):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     def save(frame, name):
         frame.to_csv(root/name, encoding="utf-8-sig", index=False)
+    labels = {**LABELS, **value.LABELS}
+    methods = ORIGINAL if classic else METHODS
+    if classic:
+        labels.update(vol_ratio_20="量/含当日20均量",turnover_ratio_20="换手/含当日20均值",new_rank="初排名次")
     save(df, "all.csv")
+    audit_cols = ["code","name","date","value_status","is_value"]+value.COLUMNS.split()
+    audit_cols += "industryclassification updatedate covered positive peer_yield cheap_peer price_turn profit profit_base prior_pub ma10 close bias20".split()
+    save(df.reindex(columns=audit_cols),"valuation.csv")
     save(df[df.breakout_event.eq(1)], "breakout.csv")
-    save(df[df.is_bull_ma.eq(1)].sort_values("new_rank"), "alignment.csv")
+    save(df[df.is_bull_ma.eq(1)].sort_values("old_rank" if classic else "new_rank"), "alignment.csv")
     save(pd.DataFrame(audit, columns=["code", "name", "reason"]), "excluded.csv")
     html = ['''<meta charset="utf-8"><style>
 .a8{font:14px/1.6 system-ui;color:#173042;background:white;padding:16px}
@@ -68,10 +86,16 @@ def write_report(root, df, tables, audit, notes, top):
         if len(group):
             html.append(f"<p>表6 · {title} 前{len(group)}　排列天数中位 {group.age.median():.1f}　"
                         f"MA20偏离中位 {group.bias20.median():.2f}%　涨幅偏大 {group.extended.sum()} 只</p>")
-    for i, (name, flag, method, cols) in enumerate(zip(NAMES,FLAGS,METHODS,FIELDS),1):
+    for i, (name, flag, method, cols) in enumerate(zip(NAMES,FLAGS,methods,FIELDS),1):
         frame = tables[name]
+        if classic and i==6:
+            cols = "legacy_strength new_rank "+cols
         save(frame, f"{i:02}_{name}.csv")
         total = df["is_"+flag].sum()
+        if i==8 and df.is_value.isna().all():
+            warning = next((n for n in reversed(notes) if n.startswith("⚠ 表8")), "估值数据不可用")
+            html.append(f"<h3>8　{name} · 暂不可用</h3><p>{escape(warning)}</p><p>{escape(method)}</p>")
+            continue
         html.append(f"<h3>{i}　{name} · 合格 {total} / 展示 {len(frame)}</h3><p>{escape(method)}</p>")
         if frame.empty:
             html.append("<p>无入榜记录，请结合上方数据覆盖与基准状态解读。</p>")
@@ -79,7 +103,7 @@ def write_report(root, df, tables, audit, notes, top):
         out = frame[("code name date close pct_chg "+cols).split()].copy()
         if "age" in out:
             out["age"] = [("≥" if lb else "")+str(a) for a,lb in zip(out.age,frame.age_lower_bound)]
-        out = out.rename(columns=LABELS)
+        out = out.rename(columns=labels)
         out.insert(0, "名次", range(1,len(out)+1))
         html.append("<section>"+out.to_html(index=False, border=0, na_rep="—", escape=True,
                                           float_format=lambda x:f"{x:.2f}")+"</section>")

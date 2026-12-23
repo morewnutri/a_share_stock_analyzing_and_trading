@@ -1,4 +1,4 @@
-"""独立的移动筹码近似，不影响任何模型入选或次序。"""
+"""移动筹码近似，原版用于评分，改进版仅展示。"""
 import math
 import numpy as np
 import pandas as pd
