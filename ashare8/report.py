@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 from .screen import NAMES, FLAGS
-from . import value
+from . import value, signals
 
 LABELS = dict(code="代码", name="名称", date="行情日", close="收盘(前复权)", pct_chg="日涨幅%",
               vol_ratio_20="量/前20均量", turnover_ratio_20="换手/前20均值", cross="当日金叉",
@@ -33,6 +33,7 @@ FIELDS = [
     "phase first_date age strict_days recent extended bias20 gain20 gain60 old_rank ma5 ma10 ma20 ma30",
     "phase age extended bias20 gain20 gain60 combo defense_benchmark_name defense_excess_10d_pct",
     value.COLUMNS,
+    *signals.FIELDS,
 ]
 METHODS = [
     "收盘高于 MA20、MA30，MA20 近5日斜率为正，DIF > DEA。剔除表2和表3。量比用此前20日，筹码仅展示。",
@@ -56,13 +57,13 @@ ORIGINAL = [
 ]
 
 
-def write_report(root, df, tables, audit, notes, top, classic=False):
+def write_report(root, df, tables, audit, notes, top, classic=False, giant=signals.DEFAULT):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     def save(frame, name):
         frame.to_csv(root/name, encoding="utf-8-sig", index=False)
-    labels = {**LABELS, **value.LABELS}
-    methods = ORIGINAL if classic else METHODS
+    labels = {**LABELS, **value.LABELS, **signals.LABELS}
+    methods = [*(ORIGINAL if classic else METHODS), *signals.methods(giant)]
     if classic:
         labels.update(vol_ratio_20="量/含当日20均量",turnover_ratio_20="换手/含当日20均值",new_rank="初排名次")
     save(df, "all.csv")
@@ -78,7 +79,7 @@ def write_report(root, df, tables, audit, notes, top, classic=False):
 .a8 td,.a8 th{padding:6px 9px;text-align:right;border:0}
 .a8 th{position:sticky;top:0;background:#165969;color:white}
 .a8 tr:nth-child(even){background:#eff6f7}.a8 h3{color:#165969;margin:26px 0 4px}
-.a8 p{margin:4px 0 10px}</style><div class="a8"><h2>沪深主板 · 八表观察</h2>''']
+.a8 p{margin:4px 0 10px}</style><div class="a8"><h2>沪深主板 · 十二表观察</h2>''']
     html.extend("<p>"+escape(str(n))+"</p>" for n in notes)
     html.append("<p>涨幅偏大指 MA20 正偏离≥8%、20日涨幅≥15% 或60日涨幅≥30%，满足其一。阈值为研究参数。缺失项显示 — 。</p>")
     for field, title in [("old_rank", "旧强度"), ("new_rank","新排序")]:
@@ -86,7 +87,8 @@ def write_report(root, df, tables, audit, notes, top, classic=False):
         if len(group):
             html.append(f"<p>表6 · {title} 前{len(group)}　排列天数中位 {group.age.median():.1f}　"
                         f"MA20偏离中位 {group.bias20.median():.2f}%　涨幅偏大 {group.extended.sum()} 只</p>")
-    for i, (name, flag, method, cols) in enumerate(zip(NAMES,FLAGS,methods,FIELDS),1):
+    for i, (name, flag, method, cols) in enumerate(zip(NAMES, FLAGS, methods, FIELDS, strict=True), 1):
+        print(f"表{i} {name} · 选股条件　{method}", flush=True)
         frame = tables[name]
         if classic and i==6:
             cols = "legacy_strength new_rank "+cols

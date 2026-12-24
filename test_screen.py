@@ -188,7 +188,7 @@ class Tests(unittest.TestCase):
     def test_report(self):
         with TemporaryDirectory() as tmp, patch("ashare8.__main__.universe",return_value=({CODE:"<示例>","sh.600000":"震荡"},[])):
             folder = scan(Offline(),tmp)
-            self.assertEqual(len(list(folder.glob("0*.csv"))),8)
+            self.assertEqual(len(list(folder.glob("[0-9][0-9]_*.csv"))),12)
             html = (folder/"report.html").read_text()
             self.assertIn("低估修复观察",html)
             self.assertIn("估值数据不可用",html)

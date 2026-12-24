@@ -37,7 +37,7 @@ class ColabTests(unittest.TestCase):
     def test_all_flat(self):
         d=raw(np.ones(200)*10).assign(low=10,high=10)
         _, tables = rank([describe(validate(d,CODE,DAYS),CODE[3:],"示例",{})])
-        self.assertEqual(len(tables),7)
+        self.assertEqual(len(tables),11)
         self.assertTrue(tables["多头排列"].empty)
 
     def test_cross_dates(self):
@@ -60,7 +60,7 @@ class ColabTests(unittest.TestCase):
             folder=p/receipt.read_text()
             seen=[]
             present(folder,seen.append,str)
-            self.assertEqual(len(seen),8)
+            self.assertEqual(len(seen),12)
             self.assertTrue(all(x.count("<h3>")==1 and "<style>" in x for x in seen))
             with patch.object(sys,"argv",["ashare8","--dest",tmp]), \
                  patch.object(Offline,"sessions",side_effect=ConnectionError("offline")):

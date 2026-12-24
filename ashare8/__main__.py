@@ -9,13 +9,13 @@ import pandas as pd
 
 from .data import Feed, cached, cutoff, universe, validate, SHANGHAI
 from .models import INDEX_DEFINITIONS, BENCHMARK_MODE
-from .screen import describe, rank
+from .screen import describe, rank, NAMES
 from .report import write_report
-from . import value
+from . import value, signals
 from .chips import calc_moving_chip_profile
 
 
-def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True):
+def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True, giant=signals.DEFAULT):
     root = Path(dest)
     end = cutoff(as_of=as_of)
     print(f"1/4 核对上海交易日历 · 截至 {end}",flush=True)
@@ -52,7 +52,7 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
             audit.append((symbol, name, str(err)))
         else:
             consecutive = 0
-            rows.append(describe(hist, symbol[3:], name, indices, classic, chips))
+            rows.append(describe(hist, symbol[3:], name, indices, classic, chips, giant))
         if consecutive and failures <= 5:
             print(f"行情核查失败 {symbol} · {audit[-1][-1]}",flush=True)
         if consecutive >= 15:
@@ -65,7 +65,7 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
         root.mkdir(exist_ok=True, parents=True)
         pd.DataFrame(audit, columns=["code","name","reason"]).to_csv(root/"failed.csv", index=False)
         raise RuntimeError(f"待查 {len(pool)}，有效 {len(rows)}，异常 {failures}。异常超过5%或有效覆盖不足70%，停止发布。见 {root/'failed.csv'}")
-    print(f"4/4 有效 {len(rows)} 只，计算八表和输出明细",flush=True)
+    print(f"4/4 有效 {len(rows)} 只，计算十二表和输出明细",flush=True)
     df, tables = rank(rows, top, classic)
     notes.append(f"清单初筛通过 {len(pool)} · 可计算 {len(df)} · 排除或待核查 {len(audit)} · 行情异常 {failures} · 明细见 excluded.csv")
     if failures or any(a[2]=="目标日清单缺失" for a in audit):
@@ -102,11 +102,13 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
     tables = {k:df.loc[v.index] for k,v in tables.items()}
     print("表8 核对同行、估值历史和财报",flush=True)
     df, tables[value.TITLE] = value.attach(feed, df, days, notes, top)
+    tables = {name: tables[name] for name in NAMES}
+    notes.append(signals.NOTE)
     # A failed or concurrent run must not change another report for the same day.
     (root/t).mkdir(parents=True,exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="run-",dir=root/t))
     notes.append(f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 完成 · 筛选结果仅供研究")
-    write_report(folder, df, tables, audit, notes, top, classic)
+    write_report(folder, df, tables, audit, notes, top, classic, giant)
     counts = {name:len(table) for name,table in tables.items()}
     if df.is_value.isna().all():
         counts[value.TITLE] = None
@@ -125,7 +127,14 @@ def main():
     parser.add_argument("--refresh",action="store_true")
     parser.add_argument("--no-chips",action="store_true")
     parser.add_argument("--early",action="store_true",help="前七表改用改进版，表6初排优先")
+    parser.add_argument("--giant-body", type=float, default=signals.DEFAULT.body_pct)
+    parser.add_argument("--giant-volume", type=float, default=signals.DEFAULT.volume_multiple)
+    parser.add_argument("--giant-days", type=int, default=signals.DEFAULT.resistance_days)
     args = parser.parse_args()
+    try:
+        giant = signals.Giant(args.giant_body, args.giant_volume, args.giant_days)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.top <= 0:
         parser.error("top 必须为正")
     dest = Path(args.dest).resolve()
@@ -138,7 +147,7 @@ def main():
     feed = Feed(baostock)
     feed.login()
     try:
-        folder = scan(feed, args.dest, args.as_of, args.top, args.refresh, not args.no_chips, not args.early)
+        folder = scan(feed, args.dest, args.as_of, args.top, args.refresh, not args.no_chips, not args.early, giant)
         marker = folder/"complete.tmp"
         marker.write_text(str(folder.relative_to(dest)),encoding="utf-8")
         if args.receipt:

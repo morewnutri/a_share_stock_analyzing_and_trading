@@ -113,7 +113,7 @@ class Valuation(unittest.TestCase):
                 folder = scan(f,root,top=1,classic=classic)
                 meta = json.loads((folder/"summary.json").read_text())
                 self.assertEqual(meta["counts"][value.TITLE],1)
-                self.assertEqual(len(meta["counts"]),8)
+                self.assertEqual(len(meta["counts"]),12)
                 self.assertIn("净利润同比%",(folder/"report.html").read_text())
                 audit = pd.read_csv(folder/"valuation.csv",dtype={"code":str})
                 self.assertEqual(audit.loc[audit.is_value.eq(1),"code"].tolist(),[CODE[3:]])

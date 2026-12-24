@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+TABLE_COUNT = 12
 REPO = Path(__file__).resolve().parent
 
 
@@ -43,7 +44,7 @@ def environment(dest, log, env):
     if not py.is_file() or not ready.is_file():
         run_stream([sys.executable,"-m","venv","--without-pip",folder],log,"创建 Cell 2 独立环境",env)
         pip = [sys.executable,"-m","pip","--python",py]
-        run_stream([*pip,"install","-q","--timeout","45","-r",requirements],log,"安装八表依赖",env)
+        run_stream([*pip,"install","-q","--timeout","45","-r",requirements],log,"安装十二表依赖",env)
         run_stream([*pip,"check"],log,"检查依赖",env)
         ready.touch()
     return py
@@ -51,20 +52,20 @@ def environment(dest, log, env):
 
 def market_note(day, source=Path("/content/a_share_risk_v22/output/cell1.json")):
     if not source.is_file():
-        return "没有可核对的 Cell 1，八表独立展示。"
+        return "没有可核对的 Cell 1，十二表独立展示。"
     try:
         data = json.loads(source.read_text(encoding="utf-8"))
         r = data["market"]
         prior = r["expected_completed_session"]
         if r["market_regime"] == "DATA_FREEZE":
-            return "Cell 1 已冻结，不能将本次八表与市场判断合用。"
+            return "Cell 1 已冻结，不能将本次十二表与市场判断合用。"
         if r.get("valid_until") and datetime.fromisoformat(r["valid_until"]).timestamp() < datetime.now().timestamp():
-            return "Cell 1 分钟快照已过期，八表仅供独立查看。"
+            return "Cell 1 分钟快照已过期，十二表仅供独立查看。"
         if prior != day or data.get("board_date") != day:
-            return f"时点或覆盖不一致。市场收盘日 {prior}，板块 {data.get('board_date')}，八表 {day}。请分开解读。"
-        return f"Cell 1 日线及板块与八表收盘日同为 {day}。未用市场结论过滤个股。"
+            return f"时点或覆盖不一致。市场收盘日 {prior}，板块 {data.get('board_date')}，十二表 {day}。请分开解读。"
+        return f"Cell 1 日线及板块与十二表收盘日同为 {day}。未用市场结论过滤个股。"
     except (AttributeError, KeyError, ValueError, OSError, TypeError):
-        return "未能核对 Cell 1 的日期，仅展示独立八表。"
+        return "未能核对 Cell 1 的日期，仅展示独立十二表。"
 
 
 def present(folder, display, HTML):
@@ -72,25 +73,26 @@ def present(folder, display, HTML):
     doc = (folder/"report.html").read_text(encoding="utf-8")
     parts = doc.split("<h3>")
     header, style_end, _ = doc.partition("</style>")
-    if (len(parts)!=9 or len(summary["counts"])!=8 or not style_end or
+    if (len(parts) != TABLE_COUNT+1 or len(summary["counts"]) != TABLE_COUNT or not style_end or
             folder.parent.name != summary["day"] or not doc.endswith("</div>")):
         raise RuntimeError(f"报告章节或日期不完整，请检查 {folder}")
     print(f"\n本轮收盘日 {summary['day']} · 通过 {summary['valid']} · 行情异常 {summary['failures']}",flush=True)
     print(market_note(summary["day"]),flush=True)
     for note in summary["notes"]:
         print(note,flush=True)
-    print("八表展示行数", "　".join(f"{k} {v if v is not None else '未核实'}" for k,v in summary["counts"].items()),flush=True)
+    print("十二表展示行数", "　".join(f"{k} {v if v is not None else '未核实'}" for k,v in summary["counts"].items()),flush=True)
     print("完整报告",folder/"report.html",flush=True)
     for i, block in enumerate(parts[1:],1):
         prefix = parts[0] if i==1 else header+style_end+'<div class="a8">'
-        suffix = "" if i==8 else "</div>"
+        suffix = "" if i == TABLE_COUNT else "</div>"
         try:
             display(HTML(prefix+"<h3>"+block+suffix))
         except Exception as exc:
             print(f"表 {i} 页面显示失败，完整 HTML 和 CSV 仍可查看。{exc}",flush=True)
 
 
-def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None, classic=True):
+def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None, classic=True,
+        giant_body=5., giant_volume=1.5, giant_days=20):
     from IPython.display import HTML, display
     dest = Path(dest).resolve()
     dest.mkdir(exist_ok=True,parents=True)
@@ -108,7 +110,8 @@ def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None, classi
         run_stream([py,"-u","-m","ashare8.trace",*trace_stock],log,"单股逐日核对",env)
         return None
     receipt = batch/"complete.txt"
-    cmd = [py,"-u","-m","ashare8","--dest",dest,"--top",top,"--receipt",receipt]
+    cmd = [py,"-u","-m","ashare8","--dest",dest,"--top",top,"--receipt",receipt,
+           "--giant-body",giant_body,"--giant-volume",giant_volume,"--giant-days",giant_days]
     if as_of:
         cmd += ["--as-of",as_of]
     if refresh:
@@ -117,7 +120,7 @@ def run(dest,as_of=None,top=30,chips=True,refresh=False,trace_stock=None, classi
         cmd += ['--early']
     if not chips:
         cmd += ["--no-chips"]
-    run_stream(cmd,log,"运行八表",env)
+    run_stream(cmd,log,"运行十二表",env)
     if not receipt.is_file():
         raise RuntimeError(f"本次没有生成完成标记，请检查 {log}")
     folder = dest/receipt.read_text(encoding="utf-8").strip()

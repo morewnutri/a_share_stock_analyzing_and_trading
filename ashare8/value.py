@@ -225,7 +225,7 @@ def attach(feed, df, days, notes, top):
     except Exception as exc:
         # Optional data must never suppress a completed technical report or reuse yesterday's list.
         reason = f"估值数据不可用 · {type(exc).__name__} {str(exc)[:240]}"
-        notes.append("⚠ 表8 "+reason+"。保留七表，无法判断候选数量。")
+        notes.append("⚠ 表8 "+reason+"。保留其余十一表，无法判断候选数量。")
         extra = pd.DataFrame({"is_value":pd.NA,"value_status":reason},index=df.index)
         for col in COLUMNS.split():
             if col not in df:

@@ -2,13 +2,13 @@
 import numpy as np
 import pandas as pd
 
-from . import models as m, classic as original
+from . import models as m, classic as original, signals
 from .chips import calc_moving_chip_profile, _empty_chip_result
 
 NAMES = ("预启动", "突破启动", "已启动", "低位放量异动", "逆势抗跌",
-         "多头排列", "逆势抗跌＋多头排列", "低估修复观察")
+         "多头排列", "逆势抗跌＋多头排列", "低估修复观察") + signals.NAMES
 FLAGS = ("pre_breakout", "breakout_start", "uptrend", "low_volume_spike",
-         "relative_defense", "bull_ma", "defense_bull_combo", "value")
+         "relative_defense", "bull_ma", "defense_bull_combo", "value") + signals.FLAGS
 # Percentages. Research defaults, not estimated probabilities.
 HEAT = {"bias20": 8., "gain20": 15., "gain60": 30.}
 
@@ -78,7 +78,7 @@ def range_metrics(d):
                 abs_drift=abs(drift), fail_range_reason="|".join(k for k,v in checks.items() if not v))
 
 
-def describe(hist, code, name, indices, classic=False, chips=True):
+def describe(hist, code, name, indices, classic=False, chips=True, giant=signals.DEFAULT):
     d = m.compute_indicators(hist)
     if classic:
         d["vma20"] = d.volume.rolling(20).mean()
@@ -88,6 +88,7 @@ def describe(hist, code, name, indices, classic=False, chips=True):
     row = m.summarize_last_row(d, code, name, "baostock", source)
     row.update(m.compute_bull_ma_metrics(d))
     row.update(alignment(d))
+    row.update(signals.describe(d, giant))
     c = d.close.to_numpy()
     row.update(prior20=100*(c[-6]/c[-26]-1), rebound5=100*(c[-1]/c[-6]-1),
                amount20=d.amount.tail(20).mean()/1e8 if "amount" in d else np.nan)
@@ -160,4 +161,7 @@ def rank(rows, top=30, classic=False):
     df.loc[order[5], "new_rank"] = np.arange(1, len(order[5])+1)
     if classic:
         order[5] = old
-    return df, {name: df.loc[idx[:top]].copy() for name, idx in zip(NAMES, order)}
+    tables = {name: df.loc[idx[:top]].copy() for name, idx in zip(NAMES[:7], order, strict=True)}
+    for name, flag, fields in zip(signals.NAMES, signals.FLAGS, signals.SORT, strict=True):
+        tables[name] = df.loc[ordered(flag, fields)[:top]].copy()
+    return df, tables
