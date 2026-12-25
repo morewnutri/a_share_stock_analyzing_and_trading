@@ -37,9 +37,16 @@ def _check_size(codes):
 def _save_pair(path, day, snapshot, basic):
     payload = dict(day=day, snapshot=snapshot.fillna("").to_dict("list"),
                    basic=basic.fillna("").to_dict("list"))
-    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(gzip.compress(json.dumps(payload, ensure_ascii=False).encode()))
-    Path(tmp.name).replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp_path = Path(tmp.name)
+            tmp.write(gzip.compress(json.dumps(payload, ensure_ascii=False).encode()))
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _checked_pair(snapshot, basic, day):
@@ -219,7 +226,10 @@ def resolve(feed):
             except NETWORK:
                 break
         else:
-            _save_pair(path,feed.day,snapshot,basic)
+            try:
+                _save_pair(path,feed.day,snapshot,basic)
+            except OSError as exc:
+                feed.warn(f"⚠ 名单缓存写入失败，继续使用本轮已核验的名单 · {exc}")
             feed.pool_source = "baostock"
             return result
     if not feed.refresh and path.is_file():

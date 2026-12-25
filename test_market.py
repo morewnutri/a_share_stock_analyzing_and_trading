@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import signal
 from tempfile import TemporaryDirectory
@@ -8,7 +9,8 @@ from unittest.mock import patch
 import pandas as pd
 
 from ashare8.backup import Feed, DAILY
-from ashare8.data import IncompletePool, timeout
+from ashare8.__main__ import scan
+from ashare8.data import Feed as Primary, IncompletePool, timeout
 from ashare8.market import _closed_quote, _quotes, sina_names
 
 DAY = "2026-12-25"
@@ -39,6 +41,54 @@ class Recovery(TestCase):
         login = patch.object(self.feed,"login")
         self.logins = login.start()
         self.addCleanup(login.stop)
+
+    def test_clean_cache_through_report(self):
+        # Use the real sessions() path: the calendar creates the cutoff
+        # directory, but the nested day directory does not yet exist.
+        dates = pd.date_range(end=DAY,periods=431)
+        calendar = pd.DataFrame(dict(calendar_date=dates,is_trading_day=(dates.weekday<5).astype(int)))
+        days = dates[dates.weekday<5][-240:]
+        snapshot = self.full.copy()
+        snapshot.loc[1:,"tradeStatus"] = "0"  # one tradable fixture keeps the scan small
+        def query(func,*args,**kwargs):
+            if func == "query_history_k_data_plus":
+                return pd.DataFrame(dict(code=args[0], date=days, open=10., high=11., low=9., close=10.,
+                                         volume=1000., amount=10000., turn="2", adjustflag="2",
+                                         isST="0", tradestatus="1"))
+            if func == "query_stock_industry":
+                raise ConnectionError("no valuation fixture")
+            return {"query_trade_dates":calendar, "query_all_stock":snapshot,
+                    "query_stock_basic":self.basic, DAILY:self.daily}[func]
+
+        root = self.feed.context/"ashare8_output"
+        feed = Feed(None,root/"cache")
+        pair = feed.root/DAY/DAY/"verified-pool-v2.json.gz"
+        self.assertFalse(pair.parent.exists())
+        with patch.object(Primary,"get",side_effect=query), patch("ashare8.__main__.cutoff",return_value=DAY):
+            folder = scan(feed,root)
+        self.assertTrue(pair.is_file())
+        self.assertTrue((folder/"report.html").is_file())
+        summary = json.loads((folder/"summary.json").read_text())
+        self.assertEqual((summary["day"],summary["valid"],len(summary["counts"])),(DAY,1,12))
+        feed.offline = True
+        feed.sessions(DAY)
+        self.assertEqual(list(feed.stock_pool()[0]),[CODES[0]])
+        self.assertEqual(feed.pool_source,"baostock_cache")
+
+    def test_failed_cache_replace_preserves_previous_pair_and_live_pool(self):
+        with patch.object(self.feed,"get",side_effect=[self.full,self.basic]):
+            self.feed.stock_pool()
+        path = self.feed.context/"verified-pool-v2.json.gz"
+        previous = path.read_bytes()
+        fresh = self.full.copy()
+        fresh.loc[0,"code_name"] = "今日名称"
+        with patch.object(self.feed,"get",side_effect=[fresh,self.basic]), \
+             patch.object(Path,"replace",side_effect=OSError("write failed")):
+            pool,_ = self.feed.stock_pool()
+        self.assertEqual(pool[CODES[0]],"今日名称")
+        self.assertIn("名单缓存写入失败",self.feed.notes[-1])
+        self.assertEqual(path.read_bytes(),previous)
+        self.assertEqual(list(path.parent.iterdir()),[path])
 
     def test_logged_806_of_1700_retry(self):
         with patch.object(self.feed,"get",side_effect=self.short+[self.full,self.basic]) as get:
