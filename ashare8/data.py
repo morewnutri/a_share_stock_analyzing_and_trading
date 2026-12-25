@@ -30,15 +30,25 @@ def cutoff(now=None, as_of=None):
 @contextmanager
 def timeout():
     # Colab runs this in a separate Linux process. Also bound a stuck SDK recv loop.
+    expired = False
     def alarm(*args):
+        nonlocal expired
+        expired = True
         raise TimeoutError("BaoStock 请求超时")
     if not hasattr(signal, "SIGALRM"):
-        yield
+        yield lambda: None
         return
     previous = signal.signal(signal.SIGALRM, alarm)
-    try:
+    def progress():
+        # Some SDK paths log a socket error and turn it into end-of-data.
+        if expired:
+            raise TimeoutError("BaoStock 请求超时，丢弃本次不完整响应")
         signal.alarm(50)
-        yield
+    try:
+        progress()
+        yield progress
+        if expired:
+            raise TimeoutError("BaoStock 请求超时，丢弃本次不完整响应")
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
@@ -46,6 +56,10 @@ def timeout():
 
 class EmptyData(ValueError):
     """A successful query returned no rows."""
+
+
+class IncompletePool(ValueError):
+    """The response is nonempty but its market coverage is inadequate."""
 
 
 class Feed:
@@ -60,7 +74,7 @@ class Feed:
                     if result.error_code != "0":
                         raise ConnectionError(f"{result.error_code} {result.error_msg}")
                 return
-            except (OSError,RuntimeError,IndexError,EOFError) as exc:
+            except (OSError,RuntimeError,IndexError,EOFError,UnicodeError) as exc:
                 if attempt == 3:
                     raise ConnectionError(f"BaoStock 登录连续失败，未取得行情。{exc}") from exc
                 print(f"BaoStock 登录失败，准备第 {attempt+1} 次连接 · {exc}",flush=True)
@@ -77,11 +91,14 @@ class Feed:
     def get(self, func, *args, allow_empty=False, **kwargs):
         for attempt in range(2):
             try:
-                with timeout():
+                with timeout() as progress:
                     result = getattr(self.bs, func)(*args, **kwargs)
+                    progress()
                     records = []
                     while result.error_code == "0" and result.next():
                         records.append(result.get_row_data())
+                        if len(records) % 100 == 0:
+                            progress()
                     if result.error_code != "0":
                         raise ConnectionError(f"{func} {result.error_code} {result.error_msg}")
                     if func == "query_all_stock" and pd.Timestamp(result.day) != pd.Timestamp(kwargs["day"]):
@@ -99,9 +116,10 @@ class Feed:
                     if df.columns.duplicated().any():
                         raise ValueError(f"{func} 返回了重复字段")
                     return df
-            except Exception:
+            except Exception as exc:
                 if attempt:
                     raise
+                print(f"{func} 读取失败，重新登录后重取 · {exc}", flush=True)
                 clock.sleep(1)
                 self.login()
                 if getattr(self, "offline", False):
@@ -162,7 +180,7 @@ def universe(snapshot, basic, day):
     print(f"目标日主板清单 {len(active)} · 预计在市 {len(expected)} · 缺名单 {len(missing)} · 缺资料 {len(unknown)}",flush=True)
     if (len(expected) < 2000 or len(active) < 2000 or len(missing) > .02*len(expected)
             or len(unknown) > .02*len(active)):
-        raise ValueError(f"主板名单或资料不全，暂停排名。名单缺口示例 {missing[:3]}，基础资料缺口示例 {unknown[:3]}")
+        raise IncompletePool(f"主板名单或资料不全，暂停排名。名单缺口示例 {missing[:3]}，基础资料缺口示例 {unknown[:3]}")
     merged = active.merge(info[["code","ipo","out","outDate","status"]], how="left", on="code")
     pool = {}
     audit = [(c, "", "目标日清单缺失") for c in missing]

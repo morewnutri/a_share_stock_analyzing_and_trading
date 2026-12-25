@@ -11,7 +11,7 @@ import pandas as pd
 from .data import Feed as Primary, EmptyData, require, validate
 
 DAILY = "query_daily_history_k_AStock"
-NETWORK = (OSError, RuntimeError, IndexError, EOFError)
+NETWORK = (OSError, RuntimeError, IndexError, EOFError, UnicodeError)
 
 
 def eastmoney(code, days, index=False):
@@ -114,7 +114,8 @@ class Feed(Primary):
         return days
 
     def get(self, func, *args, **kwargs):
-        meta = func in ("query_trade_dates", "query_all_stock", "query_stock_basic", DAILY)
+        # The two universe responses are cached as one validated pair by stock_pool.
+        meta = func in ("query_trade_dates", DAILY)
         if func in (DAILY,"query_all_stock") and kwargs.get("day",kwargs.get("date")) != self.day:
             raise ValueError("请求日期与本轮目标日不一致")
         if meta:
@@ -138,6 +139,10 @@ class Feed(Primary):
         if func == DAILY:
             self.daily = frame
         return frame
+
+    def stock_pool(self):
+        from .market import resolve
+        return resolve(self)
 
     def prepare(self, day):
         # Take the daily status snapshot before a potential mid-run outage.

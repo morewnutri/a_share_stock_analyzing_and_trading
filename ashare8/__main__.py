@@ -24,8 +24,11 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
     t = days[-1].date().isoformat()
     print("收盘数据目标日", t, flush=True)
     print("2/4 核对交易证券名单和上市资料",flush=True)
-    snapshot = feed.get("query_all_stock", day=t)
-    pool, audit = universe(snapshot, feed.get("query_stock_basic"), days[-1])
+    if hasattr(feed, "stock_pool"):
+        pool, audit = feed.stock_pool()
+    else:
+        snapshot = feed.get("query_all_stock", day=t)
+        pool, audit = universe(snapshot, feed.get("query_stock_basic"), days[-1])
     if hasattr(feed, "prepare"):
         feed.prepare(t)
     notes = [f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 开始 · 日历截止 {end} · 目标交易日 {t} · 前复权日线"]
@@ -134,6 +137,7 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
         counts[value.TITLE] = None
     (folder/"summary.json").write_text(json.dumps(dict(day=t,valid=len(df),failures=failures,
         counts=counts,notes=notes,sources=sources,index_sources=index_sources,
+        pool_source=getattr(feed, "pool_source", "baostock"),
         missing_benchmark=int(missing_index.sum())),ensure_ascii=False),encoding="utf-8")
     print("输出", folder.resolve())
     return folder
