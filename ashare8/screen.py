@@ -3,7 +3,6 @@ import numpy as np
 import pandas as pd
 
 from . import models as m, classic as original, signals
-from .chips import calc_moving_chip_profile, _empty_chip_result
 
 NAMES = ("预启动", "突破启动", "已启动", "低位放量异动", "逆势抗跌",
          "多头排列", "逆势抗跌＋多头排列", "低估修复观察") + signals.NAMES
@@ -84,21 +83,15 @@ def describe(hist, code, name, indices, classic=False, chips=True, giant=signals
         d["vma20"] = d.volume.rolling(20).mean()
         d["turnover_ma20"] = d.turnover.rolling(20).mean()
         d["breakout_prev_high_20"] = d.close.ge(d.prev_high_20).astype(int)
-    source = "baostock" if pd.notna(d.turnover.iloc[-1]) else "missing"
-    row = m.summarize_last_row(d, code, name, "baostock", source)
+    provider = hist.attrs.get("provider", "baostock")
+    source = provider if pd.notna(d.turnover.iloc[-1]) else "missing"
+    row = m.summarize_last_row(d, code, name, provider, source)
     row.update(m.compute_bull_ma_metrics(d))
     row.update(alignment(d))
     row.update(signals.describe(d, giant))
     c = d.close.to_numpy()
     row.update(prior20=100*(c[-6]/c[-26]-1), rebound5=100*(c[-1]/c[-6]-1),
                amount20=d.amount.tail(20).mean()/1e8 if "amount" in d else np.nan)
-    if classic:
-        row["pre_turnover_bonus"] = 12 if row["turnover_ratio_20"] >= 1.5 else 0
-        row.update(_empty_chip_result())
-        # Only stocks eligible for tables 1–3 can use chip points.
-        if chips and (not m._pre_fail_reason(row) or not m._uptrend_fail_reason(row)):
-            d["chip_center_source"] = "ohlc4"
-            row.update(calc_moving_chip_profile(d, "baostock", source, "forward_adjusted"))
     row.update(m.compute_relative_defense_metrics(d, code, indices))
     days = streak(d.breakout_prev_high_20)
     row.update(break_days=days, first_break=int(days == 1),
@@ -148,13 +141,12 @@ def rank(rows, top=30, classic=False):
     early = ["extended", "tier", "-confirmed"]
     df["confirmed"] = (df.recent >= 2).astype(int)
     keys = [["-score_"+k, "-vol_ratio_20", "-price_slope_pct"] for k in FLAGS[:3]]
-    keys += [["-score_low_volume_spike", "-low_volume_ratio_3d"],
+    df["spike_ratio"] = df[["low_volume_ratio_3d", "low_turnover_ratio_3d"]].max(axis=1)
+    keys += [["-score_low_volume_spike", "-spike_ratio"],
              ["-score_relative_defense", "-defense_excess_10d_pct", "-defense_down_day_win_rate"],
              early + ["age", "heat", "-legacy_strength"],
              early + ["-combo", "age", "heat"]]
     if classic:
-        keys[:3] = [["-score_"+k, "-vol_ratio_20", "-close_slope_5"] for k in FLAGS[:3]]
-        keys[3].append("-low_turnover_ratio_3d")
         keys[4].append("-defense_excess_5d_pct")
         keys[6] = ["-combo", "-score_relative_defense", "-legacy_strength", "-defense_excess_10d_pct"]
     order = [ordered(k, fields) for k, fields in zip(FLAGS, keys)]

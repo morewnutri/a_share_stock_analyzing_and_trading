@@ -44,6 +44,10 @@ def timeout():
         signal.signal(signal.SIGALRM, previous)
 
 
+class EmptyData(ValueError):
+    """A successful query returned no rows."""
+
+
 class Feed:
     def __init__(self, sdk):
         self.bs = sdk
@@ -56,7 +60,7 @@ class Feed:
                     if result.error_code != "0":
                         raise ConnectionError(f"{result.error_code} {result.error_msg}")
                 return
-            except (OSError,RuntimeError) as exc:
+            except (OSError,RuntimeError,IndexError,EOFError) as exc:
                 if attempt == 3:
                     raise ConnectionError(f"BaoStock 登录连续失败，未取得行情。{exc}") from exc
                 print(f"BaoStock 登录失败，准备第 {attempt+1} 次连接 · {exc}",flush=True)
@@ -83,7 +87,7 @@ class Feed:
                     if func == "query_all_stock" and pd.Timestamp(result.day) != pd.Timestamp(kwargs["day"]):
                         raise ValueError("证券清单日期不一致")
                     if not records and not allow_empty:
-                        raise ValueError(f"{func} 数据为空")
+                        raise EmptyData(f"{func} 数据为空")
                     df = pd.DataFrame(records, columns=result.fields)
                     fields = ["code_name","calendar_date","is_trading_day","ipoDate","outDate","isST"]
                     fields.append("tradeStatus" if func=="query_all_stock" else "tradestatus")
@@ -100,6 +104,8 @@ class Feed:
                     raise
                 clock.sleep(1)
                 self.login()
+                if getattr(self, "offline", False):
+                    raise ConnectionError("BaoStock 重连失败")
 
     def sessions(self, end):
         start = (pd.Timestamp(end)-pd.Timedelta(days=430)).date().isoformat()
@@ -178,9 +184,13 @@ def universe(snapshot, basic, day):
 
 
 def validate(frame, code, days, index=False):
-    require(frame, ["code","date","close"] if index else
-            ["code","date","open","high","low","close","volume","amount","adjustflag","turn","isST","tradestatus"],
-            code+"日线")
+    secondary = frame.attrs.get("provider") == "eastmoney"
+    fields = ["code","date","close"]
+    if not index:
+        fields += ["open","high","low","volume","amount","turn"]
+        if not secondary:
+            fields += ["adjustflag","isST","tradestatus"]
+    require(frame, fields, code+"日线")
     if frame.empty or not frame.code.eq(code).all():
         raise ValueError("空行情或证券代码不匹配")
     d = frame.copy()
@@ -195,31 +205,39 @@ def validate(frame, code, days, index=False):
     if not pd.DatetimeIndex(d.date).equals(days[-len(d):]):
         raise ValueError("交易日期缺口")
     if index:
-        d["close"] = pd.to_numeric(d.close)
+        d["close"] = d.close.astype(float)
         if not (np.isfinite(d.close) & d.close.gt(0)).all():
             raise ValueError("指数价格无效")
         return d[["date","close"]]
-    for key in ("adjustflag","isST","tradestatus"):
-        d[key] = d[key].astype(str).str.strip()
-    if not d.adjustflag.eq("2").all():
-        raise ValueError("未验证前复权")
-    if d.isST.iloc[-1] not in ("0","1") or not d.tradestatus.isin(["0","1"]).all():
-        raise ValueError("风险标识或交易状态缺失")
-    if d.tradestatus.iloc[-1] != "1":
-        raise ValueError("交易清单与末日日线状态冲突")
-    if d.isST.iloc[-1] == "1":
-        raise ValueError("目标日ST")
-    if not d.tradestatus.tail(120).eq("1").all():
-        raise ValueError("近120日有停牌")
-    d = d[d.tradestatus.eq("1")].copy().reset_index(drop=True)
+    if secondary:
+        if frame.attrs.get("verified_day") != str(days[-1].date()) or frame.attrs.get("fqt") != 1:
+            raise ValueError("备用日线未核对截面或未请求前复权")
+    else:
+        for key in ("adjustflag","isST","tradestatus"):
+            d[key] = d[key].astype(str).str.strip()
+        if not d.adjustflag.eq("2").all():
+            raise ValueError("未验证前复权")
+        if d.isST.iloc[-1] not in ("0","1") or not d.tradestatus.isin(["0","1"]).all():
+            raise ValueError("风险标识或交易状态缺失")
+        if d.tradestatus.iloc[-1] != "1":
+            raise ValueError("交易清单与末日日线状态冲突")
+        if d.isST.iloc[-1] == "1":
+            raise ValueError("目标日ST")
+        if not d.tradestatus.tail(120).eq("1").all():
+            raise ValueError("近120日有停牌")
+        d = d[d.tradestatus.eq("1")].copy().reset_index(drop=True)
     prices = ["open","high","low","close","volume","amount"]
-    x = d[prices].apply(pd.to_numeric, errors="coerce")
+    # Parse decimal strings with the same round trip as the cached CSV.
+    x = d[prices].astype(float)
     if not (np.isfinite(x) & x.gt(0)).all().all():
         raise ValueError("价格、量或金额无效")
     if (x.high < x[["open","close","low"]].max(axis=1)).any() or (x.low > x[["open","close"]].min(axis=1)).any():
         raise ValueError("OHLC不一致")
-    d[prices] = x.astype(float)
-    turn = pd.to_numeric(d.turn, errors="coerce")
+    d[prices] = x
+    try:
+        turn = d.turn.astype(float)
+    except (ValueError, TypeError):
+        turn = pd.to_numeric(d.turn, errors="coerce")
     d["turnover"] = turn.where(np.isfinite(turn) & turn.gt(0) & turn.le(100))
     d["pct_chg"] = d.close.pct_change(fill_method=None)*100
     return d
@@ -236,6 +254,9 @@ def cached(feed, root, code, days, refresh=False):
             pass
     raw = feed.history(code, days)
     clean = validate(raw, code, days)
+    if raw.attrs.get("provider") == "eastmoney":
+        clean.attrs.update(raw.attrs)
+        return clean  # do not pollute the primary cache
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
     raw.to_csv(temp, index=False, compression="gzip")

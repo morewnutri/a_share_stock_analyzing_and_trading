@@ -1,4 +1,4 @@
-"""移动筹码近似，原版用于评分，改进版仅展示。"""
+"""移动筹码近似，仅用于榜单展示。"""
 import math
 import numpy as np
 import pandas as pd

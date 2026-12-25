@@ -406,11 +406,11 @@ def _low_spike_fail_reason(row: pd.Series) -> str:
     tr = safe_float(row.get("low_turnover_ratio_3d"), np.nan)
     return _join_fail_reasons(row, [
         ("BARS_LT_MIN", lambda r: r["bars"] >= MIN_HISTORY_BARS),
-        ("NOT_60D_LOW_ZONE", lambda r: 0 <= safe_float(r.get("low_60_distance_pct")) <= LOW_MAX_DISTANCE_TO_60D_LOW_PCT),
-        ("NOT_BOTTOM_30PCT_RANGE", lambda r: 0 <= safe_float(r.get("low_60_range_position")) <= LOW_MAX_RANGE_POSITION),
-        ("GAIN_NOT_SMALL_POSITIVE", lambda r: LOW_MIN_PRICE_RISE_PCT < safe_float(r.get("low_price_rise_pct")) <= LOW_MAX_PRICE_RISE_PCT),
+        ("NOT_60D_LOW_ZONE", lambda r: 0 <= safe_float(r.get("low_60_distance_pct")) <= LOW_MAX_DISTANCE_TO_60D_LOW_PCT + 1e-9),
+        ("NOT_BOTTOM_30PCT_RANGE", lambda r: 0 <= safe_float(r.get("low_60_range_position")) <= LOW_MAX_RANGE_POSITION + 1e-9),
+        ("GAIN_NOT_SMALL_POSITIVE", lambda r: LOW_MIN_PRICE_RISE_PCT < safe_float(r.get("low_price_rise_pct")) <= LOW_MAX_PRICE_RISE_PCT + 1e-9),
         ("NO_VOLUME_OR_TURNOVER_SPIKE", lambda r: (pd.notna(vr) and vr >= LOW_SPIKE_RATIO_THRESHOLD) or (pd.notna(tr) and tr >= LOW_SPIKE_RATIO_THRESHOLD)),
-        ("PRICE_VOLUME_NOT_DIVERGENT", lambda r: safe_float(r.get("low_amplification_price_multiple")) >= LOW_MIN_AMPLIFICATION_TO_PRICE_MULTIPLE),
+        ("PRICE_VOLUME_NOT_DIVERGENT", lambda r: safe_float(r.get("low_amplification_price_multiple")) >= LOW_MIN_AMPLIFICATION_TO_PRICE_MULTIPLE - 1e-9),
     ])
 
 

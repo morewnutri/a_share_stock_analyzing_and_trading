@@ -7,12 +7,13 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from .data import Feed, cached, cutoff, universe, validate, SHANGHAI
+from .backup import Feed
+from .data import cached, cutoff, universe, validate, SHANGHAI
 from .models import INDEX_DEFINITIONS, BENCHMARK_MODE
 from .screen import describe, rank, NAMES
 from .report import write_report
 from . import value, signals
-from .chips import calc_moving_chip_profile
+from .chips import calc_moving_chip_profile, _empty_chip_result
 
 
 def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True, giant=signals.DEFAULT):
@@ -25,16 +26,21 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
     print("2/4 核对交易证券名单和上市资料",flush=True)
     snapshot = feed.get("query_all_stock", day=t)
     pool, audit = universe(snapshot, feed.get("query_stock_basic"), days[-1])
-    notes = [f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 开始 · 日历截止 {end} · 目标交易日 {t} · BaoStock 前复权日线"]
-    indices = {}
+    if hasattr(feed, "prepare"):
+        feed.prepare(t)
+    notes = [f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 开始 · 日历截止 {end} · 目标交易日 {t} · 前复权日线"]
+    indices, index_sources = {}, {}
     for key in (["csi300"] if BENCHMARK_MODE == "csi300" else ["sh","sz"]):
         info = INDEX_DEFINITIONS[key]
         code = info["baostock"]
         try:
-            indices[key] = validate(feed.history(code, days, index=True), code, days, index=True)
+            raw = feed.history(code, days, index=True)
+            indices[key] = validate(raw, code, days, index=True)
+            index_sources[key] = raw.attrs.get("provider", "baostock")
         except Exception as err:
             notes.append(f"{info['name']} 不可用，相关表5、7缺数据 · {err}")
     rows, failures, consecutive = [], 0, 0
+    chip_inputs = {}
     print(f"3/4 待核对 {len(pool)} 只，按日缓存，支持中断重跑", flush=True)
     for i, (symbol, name) in enumerate(sorted(pool.items()),1):
         try:
@@ -52,7 +58,11 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
             audit.append((symbol, name, str(err)))
         else:
             consecutive = 0
-            rows.append(describe(hist, symbol[3:], name, indices, classic, chips, giant))
+            row = describe(hist, symbol[3:], name, indices, classic, chips, giant)
+            rows.append(row)
+            if chips:
+                # Retain only numerical inputs, not entire provider payloads.
+                chip_inputs[row["code"]] = hist[["date","open","high","low","close","turnover","volume"]].copy()
         if consecutive and failures <= 5:
             print(f"行情核查失败 {symbol} · {audit[-1][-1]}",flush=True)
         if consecutive >= 15:
@@ -75,30 +85,38 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
         if len(part):
             r = part.iloc[0]
             notes.append(f"{r.defense_benchmark_name} {r.defense_benchmark_date} · 5日 {r.defense_index_5d_pct:.2f}% · 10日 {r.defense_index_10d_pct:.2f}% · 回调条件 {'满足' if r.defense_index_pullback else '未满足'} · 对齐 {len(part)}")
-    if classic:
-        notes.append("表1–7 原版规则与排序 · 采用当前主板数据核验和最多240日输入。"
-                     + (f"合格筹码估算 {df.chip_valid.sum()} 只，参与表1–3加分。" if chips else "已关闭筹码加分，排名可能变化。"))
+    notes.extend(getattr(feed, "notes", []))
+    sources = {str(k):int(v) for k,v in df.source.value_counts().items()}
+    notes.append("日线来源 "+str(sources)+" · 指数来源 "+str(index_sources)+"。个股来源见各表及 all.csv。")
+    if "eastmoney" in sources:
+        notes.append("⚠ 东方财富按前复权请求并核对末日量额，复权算法、取整及换手口径可能与主源不同。")
+    missing_index = ~df.defense_data_status.eq("OK")
+    if missing_index.any():
+        for key in ("is_relative_defense","is_defense_bull_combo"):
+            df[key] = df[key].astype("Int64").mask(missing_index)
+        notes.append(f"⚠ 表5、7 缺少可对齐基准 {missing_index.sum()} 只，仅统计已核实样本。")
+    notes.append(("经典模式 · 表6原强度优先。" if classic else "初排模式 · 表6初排优先。") +
+                 "表1–3仅按技术和成交量排序，表4量与换手取较强者。筹码仅展示。")
+    selected = set().union(*(tables[n].index for n in NAMES[:3]))
+    chip_rows = []
+    for idx, r in df.iterrows():
+        result = _empty_chip_result()
+        result["chip_confidence"] = "未计算" if chips else "已关闭"
+        if chips and idx in selected:
+            d = chip_inputs[r.code]
+            d["chip_center_source"] = "ohlc4"
+            try:
+                result = calc_moving_chip_profile(d, r.source, r.turnover_source, "forward_adjusted")
+            except Exception as exc:
+                result["chip_confidence"] = "计算异常"
+                notes.append(f"⚠ {r.code} 筹码估算失败 · {str(exc)[:120]}")
+        chip_rows.append(result)
+    chip_inputs.clear()
+    df = df.join(pd.DataFrame(chip_rows, index=df.index))
+    if chips:
+        notes.append(f"表1–3展示样本 {len(selected)} 只，筹码覆盖达标 {int(df.chip_valid.sum())} 只。四价均值近似。")
     else:
-        notes.append("表1–7 改进版 · 多头初排优先，筹码仅展示。")
-        # Calculate expensive side data only after all rankings are final.
-        selected = sorted(set().union(*(set(f.index) for f in list(tables.values())[:3])))
-        for col in ["chip_cost50","chip_concentration70_pct","chip_profit_ratio_pct"]:
-            df[col] = np.nan
-        df["chip_confidence"] = pd.Series("未计算", index=df.index, dtype=object)
-        if chips:
-            for idx in selected:
-                code = df.at[idx, "code"]
-                symbol = ("sh." if code.startswith("6") else "sz.")+code
-                d = cached(feed, root/"cache", symbol, days)
-                d["chip_center_source"] = "ohlc4"
-                result = calc_moving_chip_profile(d, "baostock", "baostock", "forward_adjusted")
-                for k,v in result.items():
-                    if k not in df:
-                        df[k] = "" if isinstance(v,str) else np.nan
-                    df.at[idx,k] = v
-            notes.append(f"表1–3展示样本 {len(selected)} 只，筹码覆盖达标 {int(df.get('chip_valid',pd.Series(dtype=float)).sum())} 只。四价均值近似，不参与排名。")
-        else:
-            notes.append("已关闭筹码估算，排序保持不变。")
+        notes.append("已关闭筹码估算，排序保持不变。")
     tables = {k:df.loc[v.index] for k,v in tables.items()}
     print("表8 核对同行、估值历史和财报",flush=True)
     df, tables[value.TITLE] = value.attach(feed, df, days, notes, top)
@@ -110,10 +128,13 @@ def scan(feed, dest, as_of=None, top=30, refresh=False, chips=True, classic=True
     notes.append(f"上海时间 {datetime.now(SHANGHAI):%Y-%m-%d %H:%M} 完成 · 筛选结果仅供研究")
     write_report(folder, df, tables, audit, notes, top, classic, giant)
     counts = {name:len(table) for name,table in tables.items()}
+    if missing_index.all():
+        counts[NAMES[4]] = counts[NAMES[6]] = None
     if df.is_value.isna().all():
         counts[value.TITLE] = None
     (folder/"summary.json").write_text(json.dumps(dict(day=t,valid=len(df),failures=failures,
-        counts=counts,notes=notes),ensure_ascii=False),encoding="utf-8")
+        counts=counts,notes=notes,sources=sources,index_sources=index_sources,
+        missing_benchmark=int(missing_index.sum())),ensure_ascii=False),encoding="utf-8")
     print("输出", folder.resolve())
     return folder
 
@@ -144,7 +165,7 @@ def main():
     import baostock
     print(f"Python {sys.version.split()[0]} · pandas {pd.__version__} · numpy {np.__version__} · BaoStock {getattr(baostock,'__version__','unknown')}",flush=True)
     print("连接 BaoStock",flush=True)
-    feed = Feed(baostock)
+    feed = Feed(baostock, dest/"cache", args.refresh)
     feed.login()
     try:
         folder = scan(feed, args.dest, args.as_of, args.top, args.refresh, not args.no_chips, not args.early, giant)
